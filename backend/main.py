@@ -15,6 +15,8 @@ from backend.security import (
 )
 from psycopg.errors import UniqueViolation
 from decimal import Decimal
+from fastapi import Request
+from backend.audit import create_audit_log
 
 app = FastAPI(title="CoreBank API")
 security = HTTPBearer()
@@ -172,6 +174,7 @@ def get_customers():
 def transfer_money(
     account_id: int,
     transfer: TransferRequest,
+    request: Request,
     current_user: dict = Depends(get_current_user)
 ):
     if account_id == transfer.to_account_id:
@@ -275,8 +278,19 @@ def transfer_money(
                     "completed"
                 )
             )
-
             transaction_id = cur.fetchone()[0]
+
+        create_audit_log(
+            conn,
+            current_user["id"],
+            "MONEY_TRANSFER",
+            (
+                f"Transferred {transfer.amount} {source[2]} "
+                f"from account {source[0]} "
+                f"to account {destination[0]}"
+            ),
+            request.client.host if request.client else None
+        )
 
         conn.commit()
 
@@ -449,6 +463,7 @@ def get_transactions(
 def deposit_money(
     account_id: int,
     deposit: DepositRequest,
+    request: Request,
     current_user: dict = Depends(get_current_user)
 ):
     conn = get_connection()
@@ -478,6 +493,14 @@ def deposit_money(
                     detail="Account not found"
                 )
 
+        create_audit_log(
+            conn,
+            current_user["id"],
+            "MONEY_DEPOSIT",
+            f"Deposited {deposit.amount} {account[2]} to account {account[1]}",
+            request.client.host if request.client else None
+        )
+
         conn.commit()
 
         return {
@@ -488,9 +511,16 @@ def deposit_money(
             "balance": str(account[3])
         }
 
-    except Exception:
+    except HTTPException:
         conn.rollback()
         raise
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Deposit failed"
+        )
 
     finally:
         conn.close()
@@ -499,6 +529,7 @@ def deposit_money(
 def withdraw_money(
     account_id: int,
     withdrawal: WithdrawRequest,
+    request: Request,
     current_user: dict = Depends(get_current_user)
 ):
     conn = get_connection()
@@ -534,6 +565,15 @@ def withdraw_money(
                     detail="Account not found or insufficient balance"
                 )
 
+        create_audit_log(
+            conn,
+            current_user["id"],
+            "MONEY_WITHDRAWAL",
+            f"Withdrawn {withdrawal.amount} {account[2]} "
+            f"from account {account[1]}",
+            request.client.host if request.client else None
+        )
+
         conn.commit()
 
         return {
@@ -544,9 +584,16 @@ def withdraw_money(
             "balance": str(account[3])
         }
 
-    except Exception:
+    except HTTPException:
         conn.rollback()
         raise
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Withdrawal failed"
+        )
 
     finally:
         conn.close()
