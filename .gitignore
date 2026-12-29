@@ -18,3 +18,4 @@ backups/
 
 # IDE
 .vscode/
+corebank_backup*
