@@ -63,6 +63,21 @@ def get_current_user(
     finally:
         conn.close()
 
+def require_role(required_role: str):
+
+    def role_checker(
+        current_user: dict = Depends(get_current_user)
+    ):
+        if current_user["role"] != required_role:
+            raise HTTPException(
+                status_code=403,
+                detail="Insufficient permissions"
+            )
+
+        return current_user
+
+    return role_checker
+
 # Request Models
 
 class CustomerCreate(BaseModel):
@@ -285,6 +300,15 @@ def login_user(user: LoginRequest):
 def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 # Background Task Endpoint
+
+@app.get("/admin/dashboard")
+def admin_dashboard(
+    current_user: dict = Depends(require_role("admin"))
+):
+    return {
+        "message": "Welcome to Admin Dashboard",
+        "user": current_user
+    }
 
 @app.post("/tasks")
 def create_task(task: TaskCreate):
