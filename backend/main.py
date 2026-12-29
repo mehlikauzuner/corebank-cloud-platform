@@ -14,6 +14,8 @@ from backend.security import (
     create_access_token
 )
 from psycopg.errors import UniqueViolation
+from decimal import Decimal
+
 app = FastAPI(title="CoreBank API")
 security = HTTPBearer()
 
@@ -85,6 +87,10 @@ class CustomerCreate(BaseModel):
     email: EmailStr
 
 
+class AccountCreate(BaseModel):
+    currency: str = Field(default="TRY", min_length=3, max_length=3)
+
+
 class RegisterRequest(BaseModel):
     full_name: str
     email: EmailStr
@@ -100,6 +106,16 @@ class TaskCreate(BaseModel):
     task_name: str
 
 
+class DepositRequest(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+
+class WithdrawRequest(BaseModel):
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+
+class TransferRequest(BaseModel):
+    to_account_id: int
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    description: str | None = None
 # General Endpoints
 
 @app.get("/")
@@ -152,6 +168,141 @@ def get_customers():
     finally:
         conn.close()
 
+@app.post("/accounts/{account_id}/transfer")
+def transfer_money(
+    account_id: int,
+    transfer: TransferRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    if account_id == transfer.to_account_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Source and destination accounts must be different"
+        )
+
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+            # Kullanıcının müşteri ID'sini bul
+            cur.execute(
+                "SELECT customer_id FROM users WHERE id = %s",
+                (current_user["id"],)
+            )
+            customer = cur.fetchone()
+
+            if not customer:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Customer not found"
+                )
+
+            # Her iki hesabı da kilitleyerek oku
+            cur.execute(
+                """
+                SELECT id, customer_id, currency, balance
+                FROM accounts
+                WHERE id IN (%s, %s)
+                ORDER BY id
+                FOR UPDATE
+                """,
+                (account_id, transfer.to_account_id)
+            )
+            accounts = {row[0]: row for row in cur.fetchall()}
+
+            source = accounts.get(account_id)
+            destination = accounts.get(transfer.to_account_id)
+
+            if not source or not destination:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Account not found"
+                )
+
+            if source[1] != customer[0]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You do not own the source account"
+                )
+
+            if source[2] != destination[2]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Account currencies do not match"
+                )
+
+            if source[3] < transfer.amount:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Insufficient balance"
+                )
+
+            # Gönderen hesaptan düş
+            cur.execute(
+                """
+                UPDATE accounts
+                SET balance = balance - %s
+                WHERE id = %s
+                """,
+                (transfer.amount, account_id)
+            )
+
+            # Alıcı hesaba ekle
+            cur.execute(
+                """
+                UPDATE accounts
+                SET balance = balance + %s
+                WHERE id = %s
+                """,
+                (transfer.amount, transfer.to_account_id)
+            )
+
+            # Transfer kaydını oluştur
+            cur.execute(
+                """
+                INSERT INTO transactions
+                (from_account_id, to_account_id, amount,
+                 currency, description, status)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    account_id,
+                    transfer.to_account_id,
+                    transfer.amount,
+                    source[2],
+                    transfer.description,
+                    "completed"
+                )
+            )
+
+            transaction_id = cur.fetchone()[0]
+
+        conn.commit()
+
+        return {
+            "message": "Transfer completed successfully",
+            "transaction_id": transaction_id,
+            "from_account_id": account_id,
+            "to_account_id": transfer.to_account_id,
+            "amount": str(transfer.amount),
+            "currency": source[2],
+            "status": "completed"
+        }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Transfer failed"
+        )
+
+    finally:
+        conn.close()
 
 @app.post("/customers")
 def create_customer(customer: CustomerCreate):
@@ -187,6 +338,215 @@ def create_customer(customer: CustomerCreate):
             status_code=400,
             detail="Customer could not be created"
         )
+
+    finally:
+        conn.close()
+
+@app.post("/accounts", status_code=201)
+def create_account(
+    account: AccountCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT customer_id FROM users WHERE id = %s",
+                (current_user["id"],)
+            )
+            customer = cur.fetchone()
+
+            if not customer:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Customer not found"
+                )
+
+            cur.execute(
+                """
+                INSERT INTO accounts
+                (customer_id, account_number, currency)
+                VALUES (%s, %s, %s)
+                RETURNING id, account_number, currency, balance
+                """,
+                (
+                    customer[0],
+                    "CB" + str(__import__("secrets").randbelow(10**10)).zfill(10),
+                    account.currency.upper()
+                )
+            )
+            new_account = cur.fetchone()
+
+        conn.commit()
+
+        return {
+            "id": new_account[0],
+            "account_number": new_account[1],
+            "currency": new_account[2],
+            "balance": str(new_account[3])
+        }
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+@app.get("/transactions")
+def get_transactions(
+    current_user: dict = Depends(get_current_user)
+):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    t.id,
+                    t.from_account_id,
+                    t.to_account_id,
+                    t.amount,
+                    t.currency,
+                    t.description,
+                    t.status,
+                    t.created_at
+                FROM transactions t
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM accounts a
+                    JOIN users u ON u.customer_id = a.customer_id
+                    WHERE u.id = %s
+                    AND a.id IN (t.from_account_id, t.to_account_id)
+                )
+                ORDER BY t.created_at DESC
+                """,
+                (current_user["id"],)
+            )
+
+            rows = cur.fetchall()
+
+        return [
+            {
+                "transaction_id": row[0],
+                "from_account_id": row[1],
+                "to_account_id": row[2],
+                "amount": str(row[3]),
+                "currency": row[4],
+                "description": row[5],
+                "status": row[6],
+                "created_at": row[7].isoformat()
+            }
+            for row in rows
+        ]
+
+    finally:
+        conn.close()
+
+@app.post("/accounts/{account_id}/deposit")
+def deposit_money(
+    account_id: int,
+    deposit: DepositRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE accounts
+                SET balance = balance + %s
+                WHERE id = %s
+                AND customer_id = (
+                    SELECT customer_id
+                    FROM users
+                    WHERE id = %s
+                )
+                RETURNING id, account_number, currency, balance
+                """,
+                (deposit.amount, account_id, current_user["id"])
+            )
+
+            account = cur.fetchone()
+
+            if not account:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Account not found"
+                )
+
+        conn.commit()
+
+        return {
+            "message": "Money deposited successfully",
+            "account_id": account[0],
+            "account_number": account[1],
+            "currency": account[2],
+            "balance": str(account[3])
+        }
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+@app.post("/accounts/{account_id}/withdraw")
+def withdraw_money(
+    account_id: int,
+    withdrawal: WithdrawRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE accounts
+                SET balance = balance - %s
+                WHERE id = %s
+                AND customer_id = (
+                    SELECT customer_id
+                    FROM users
+                    WHERE id = %s
+                )
+                AND balance >= %s
+                RETURNING id, account_number, currency, balance
+                """,
+                (
+                    withdrawal.amount,
+                    account_id,
+                    current_user["id"],
+                    withdrawal.amount
+                )
+            )
+
+            account = cur.fetchone()
+
+            if not account:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Account not found or insufficient balance"
+                )
+
+        conn.commit()
+
+        return {
+            "message": "Money withdrawn successfully",
+            "account_id": account[0],
+            "account_number": account[1],
+            "currency": account[2],
+            "balance": str(account[3])
+        }
+
+    except Exception:
+        conn.rollback()
+        raise
 
     finally:
         conn.close()
