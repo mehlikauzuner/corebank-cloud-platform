@@ -68,7 +68,8 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: eu-north-1
-
+          audience: sts.amazonaws.com
+          
       - name: Deploy to EC2 through SSM
         env:
           EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
