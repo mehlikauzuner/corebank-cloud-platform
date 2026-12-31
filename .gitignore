@@ -19,3 +19,11 @@ backups/
 # IDE
 .vscode/
 corebank_backup*
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars

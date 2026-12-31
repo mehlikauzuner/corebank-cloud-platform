@@ -1,0 +1,143 @@
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = "eu-north-1"
+}
+
+# VPC - Ana ağımız
+resource "aws_vpc" "corebank_vpc" {
+  cidr_block = "10.0.0.0/16"
+
+  tags = {
+    Name = "corebank-vpc"
+  }
+}
+
+# Public Subnet - İnternete açık ağ
+resource "aws_subnet" "corebank_public_subnet" {
+  vpc_id                  = aws_vpc.corebank_vpc.id
+  cidr_block              = "10.0.1.0/24"
+  availability_zone       = "eu-north-1a"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "corebank-public-subnet"
+  }
+}
+
+# Private Subnet - İç ağ
+resource "aws_subnet" "corebank_private_subnet" {
+  vpc_id            = aws_vpc.corebank_vpc.id
+  cidr_block        = "10.0.2.0/24"
+  availability_zone = "eu-north-1a"
+
+  tags = {
+    Name = "corebank-private-subnet"
+  }
+}
+
+# Internet Gateway
+resource "aws_internet_gateway" "corebank_igw" {
+  vpc_id = aws_vpc.corebank_vpc.id
+
+  tags = {
+    Name = "corebank-igw"
+  }
+}
+
+# Public Route Table
+resource "aws_route_table" "corebank_public_rt" {
+  vpc_id = aws_vpc.corebank_vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.corebank_igw.id
+  }
+
+  tags = {
+    Name = "corebank-public-rt"
+  }
+}
+
+# Public Subnet - Route Table bağlantısı
+resource "aws_route_table_association" "corebank_public_association" {
+  subnet_id      = aws_subnet.corebank_public_subnet.id
+  route_table_id = aws_route_table.corebank_public_rt.id
+}
+
+# Security Group - EC2 güvenlik duvarı
+resource "aws_security_group" "corebank_ec2_sg" {
+  name        = "corebank-ec2-sg"
+  description = "Security group for CoreBank EC2"
+  vpc_id      = aws_vpc.corebank_vpc.id
+
+  # SSH - Sunucuya uzaktan bağlanma
+  ingress {
+    description = "Allow SSH from my IP"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["31.145.216.80/32"]
+  }
+
+  # HTTP - Nginx üzerinden web erişimi
+  ingress {
+    description = "Allow HTTP access"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # HTTPS - Şifreli web erişimi
+  ingress {
+    description = "Allow HTTPS access"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # Sunucunun dışarıya bağlantısı
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "corebank-ec2-sg"
+  }
+}
+
+# EC2 için SSH Key Pair
+resource "aws_key_pair" "corebank_key" {
+  key_name   = "corebank-ec2-key"
+  public_key = file("~/.ssh/corebank-ec2.pub")
+}
+
+# EC2 Sunucusu
+resource "aws_instance" "corebank_ec2" {
+  ami                    = "ami-0f6185fb89017a175"
+  instance_type          = "t3.micro"
+  subnet_id              = aws_subnet.corebank_public_subnet.id
+  vpc_security_group_ids = [aws_security_group.corebank_ec2_sg.id]
+  key_name               = aws_key_pair.corebank_key.key_name
+
+  tags = {
+    Name = "corebank-ec2"
+  }
+}
+
+# EC2 Public IP adresini göster
+output "corebank_ec2_public_ip" {
+  value = aws_instance.corebank_ec2.public_ip
+}
